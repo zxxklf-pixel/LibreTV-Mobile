@@ -1,0 +1,32 @@
+node_modules/
+.next/
+out/
+.env
+.env*.local
+*.tsbuildinfo
+vitest-results.json
+*.log
+
+# AI 工具产物（本机会话/缓存数据，不入库）
+.mimosa/
+.zcode/
+.codebuddy/
+generated-images/
+
+# Local deployment, authentication and signing
+.env.*
+!.env.example
+*.env
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+*.apk
+*.aab
+local.properties
+
+# 网站导出的个人源列表与设置
+LibreTV-SourceList_*.json
+LibreTV-Settings_*.json
+public-sources/

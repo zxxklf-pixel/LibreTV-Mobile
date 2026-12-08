@@ -1,0 +1,31 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+def serverUrl = providers.gradleProperty('libretvServerUrl').orElse('http://10.0.2.2:8080/tv').get()
+def endpoint = new URI(serverUrl)
+if (!(endpoint.scheme in ['http', 'https']) || !endpoint.host || endpoint.userInfo != null ||
+        endpoint.query != null || endpoint.fragment != null || endpoint.port == 0 || endpoint.port > 65535 ||
+        endpoint.path.split('/').any { it == '.' || it == '..' }) {
+    throw new GradleException('libretvServerUrl 需要填写完整的 HTTP(S) 站点地址，可以带部署路径。')
+}
+
+android {
+    buildFeatures { buildConfig = true }
+    namespace 'org.libretv.mobile'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'org.libretv.mobile'
+        minSdk 26
+        targetSdk 35
+        buildConfigField 'String', 'LIBRETV_SERVER_URL', groovy.json.JsonOutput.toJson(serverUrl)
+        versionCode 7
+        versionName '0.7'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
