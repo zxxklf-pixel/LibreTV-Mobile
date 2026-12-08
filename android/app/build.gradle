@@ -21,8 +21,8 @@ android {
         minSdk 26
         targetSdk 35
         buildConfigField 'String', 'LIBRETV_SERVER_URL', groovy.json.JsonOutput.toJson(serverUrl)
-        versionCode 7
-        versionName '0.7'
+        versionCode 8
+        versionName '0.8'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8

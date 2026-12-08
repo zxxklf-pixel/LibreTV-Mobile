@@ -168,6 +168,35 @@ final class LibreApi {
         }
     }
 
+    Catalog loadCatalog(String password, android.content.SharedPreferences privateStore) throws Exception {
+        String saved = privateStore.getString("sourceCatalogV1", "");
+        if (!saved.isEmpty()) {
+            Catalog cached = new Catalog();
+            try {
+                JSONObject data = new JSONObject(saved);
+                cached.addAll(data.getJSONArray("sources"));
+                JSONArray subscriptions = data.getJSONArray("subscriptions");
+                for (int i = 0; i < subscriptions.length(); i++) cached.subscriptions.add(subscriptions.getString(i));
+            } catch (JSONException invalid) {
+                cached.sources.clear();
+            }
+            if (!cached.sources.isEmpty()) {
+                if (session.isEmpty() || !request("auth", null).getBoolean("verified")) {
+                    if (password.isEmpty()) throw new HttpError(401, "请输入站点访问密码");
+                    request("auth", new JSONObject().put("password", password));
+                }
+                return cached;
+            }
+        }
+        Catalog loaded = catalog(connect(password), null);
+        if (!loaded.sources.isEmpty() && loaded.warnings.isEmpty()) {
+            JSONObject snapshot = new JSONObject().put("sources", new JSONArray(loaded.sources.values()))
+                    .put("subscriptions", new JSONArray(loaded.subscriptions));
+            privateStore.edit().putString("sourceCatalogV1", snapshot.toString()).apply();
+        }
+        return loaded;
+    }
+
     Catalog catalog(JSONObject status, JSONArray custom) throws Exception {
         Catalog catalog = new Catalog();
         catalog.addAll(status.optJSONArray("defaultSources"));

@@ -141,7 +141,7 @@ final class EpisodeDownloadPicker extends LinearLayout {
             if (selected.contains(e.key) && state(e).isEmpty()
                     && queue.queue(origin, e.key, e.url, e.filename) != null) added++;
         }
-        if (added > 0 && !queue.startQueue()) { close.run(); return; }
+        if (added > 0 && !queue.startQueue((android.app.Activity)getContext())) { close.run(); return; }
         Toast.makeText(getContext(), added > 0 ? "已加入 " + added + " 集" : "所选剧集已有下载任务", Toast.LENGTH_SHORT).show();
         close.run();
     }

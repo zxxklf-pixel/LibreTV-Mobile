@@ -15,7 +15,7 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Queue mutations run on the main thread. File writes and cleanup share one serial worker. */
+/** Queue mutations run on the main thread. Each episode owns its directory; unrelated cleanup never waits for network I/O. */
 final class Downloads {
     static final String QUEUED = "queued", RUNNING = "running", PAUSED = "paused",
             FAILED = "failed", DONE = "done", REMOVING = "removing";
@@ -50,13 +50,14 @@ final class Downloads {
     private final SharedPreferences records;
     final SharedPreferences settings;
     private final Map<String,Entry> entries = new LinkedHashMap<>();
+    private static final int MAX_EPISODES = 2;
+    private final ExecutorService workers = Executors.newFixedThreadPool(MAX_EPISODES);
+    private final Map<Entry, EpisodeDownload> active = new LinkedHashMap<>();
     private final ExecutorService files = Executors.newSingleThreadExecutor();
     final Set<Runnable> listeners = new HashSet<>();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private EpisodeDownload transfer;
-    private Entry active;
     private DownloadService host;
-    private long lastUpdate;
+
 
     private Downloads(Context context) {
         this.context = context;
@@ -84,16 +85,11 @@ final class Downloads {
             }
             break;
         }
-        if (e.status.equals(RUNNING) || e.status.equals(QUEUED)) {
-            e.status = PAUSED; persist(e);
+        if (e.status.equals(RUNNING)) {
+            e.status = QUEUED; persist(e);
         } else if (e.status.equals(DONE) && file(e) == null) {
             e.status = FAILED; e.error = "本地视频已丢失，请重新下载"; persist(e);
         }
-        // Only called on a fresh process, before any download or playback workers exist.
-        files.execute(() -> {
-            File[] abandoned = dir.listFiles((folder, name) -> name.startsWith("fetch-"));
-            if (abandoned != null) for (File f : abandoned) f.delete();
-        });
     }
 
     List<Entry> newest() {
@@ -109,7 +105,8 @@ final class Downloads {
     }
 
     PlaybackBridge.Media playing(Entry e) {
-        return e != null && active == e && e.status.equals(RUNNING) && transfer != null ? transfer.media : null;
+        EpisodeDownload job = active.get(e);
+        return job != null && RUNNING.equals(e.status) ? job.media : null;
     }
 
     Entry get(String id) { return entries.get(id); }
@@ -126,10 +123,10 @@ final class Downloads {
         if (queued == null) {
             Entry existing = library.episode(site, key);
             Toast.makeText(activity, DONE.equals(existing.status) ? "已下载，可在「我的下载」播放" : "本集已在下载队列", Toast.LENGTH_SHORT).show();
-        } else if (library.startQueue()) Toast.makeText(activity, "已加入下载队列", Toast.LENGTH_SHORT).show();
+        } else if (library.startQueue(activity)) Toast.makeText(activity, "已加入下载队列", Toast.LENGTH_SHORT).show();
     }
 
-    /** Stage each selected episode, then wake the serial service once per batch. */
+    /** Stage each selected episode, then wake the download service once per batch. */
     Entry queue(String site, String key, String url, String title) {
         Entry match = episode(site, key);
         if (match == null) {
@@ -153,12 +150,30 @@ final class Downloads {
         persist(e);
     }
 
-    boolean resume(Entry e) {
+    boolean resume(Activity activity, Entry e) {
+        if (entries.get(e.id) != e || REMOVING.equals(e.status)) return false;
         markQueued(e);
-        return startQueue();
+        return startQueue(activity);
     }
 
-    boolean startQueue() {
+    boolean startQueue(Activity activity) {
+        boolean started = wakeService();
+        if (started && android.os.Build.VERSION.SDK_INT >= 33
+                && activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && !settings.getBoolean("askedNotifications", false)) {
+            settings.edit().putBoolean("askedNotifications", true).apply();
+            activity.requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 110);
+        }
+        return started;
+    }
+
+    void recoverQueue() {
+        if (host == null) for (Entry e : entries.values()) {
+            if (QUEUED.equals(e.status)) { wakeService(); return; }
+        }
+    }
+
+    private boolean wakeService() {
         updateViews();
         try {
             if (host == null) context.startForegroundService(new Intent(context, DownloadService.class));
@@ -172,16 +187,19 @@ final class Downloads {
     }
 
     void pause(Entry e) {
-        if (e == active && transfer != null) transfer.cancel();
+        EpisodeDownload job = active.get(e);
+        if (job != null) job.cancel();
         e.status = PAUSED;
         changed(e);
     }
 
     void remove(Entry e) {
-        if (e == active && transfer != null) transfer.cancel();
+        if (entries.get(e.id) != e || REMOVING.equals(e.status)) return;
+        EpisodeDownload job = active.get(e);
+        if (job != null) job.cancel();
         e.status = REMOVING;
         changed(e);
-        erase(e);
+        if (job == null) erase(e);
     }
 
     private void erase(Entry e) {
@@ -221,36 +239,46 @@ final class Downloads {
     }
 
     private void pump() {
-        if (host == null || transfer != null) return;
-        Entry next = null;
-        for (Entry e : entries.values()) if (e.status.equals(QUEUED) && (next == null || e.created < next.created)) next = e;
-        if (next == null) {
+        if (host == null) return;
+        while (active.size() < MAX_EPISODES) {
+            Entry next = null;
+            for (Entry e : entries.values()) {
+                if (QUEUED.equals(e.status) && !active.containsKey(e) && (next == null || e.created < next.created)) next = e;
+            }
+            if (next == null) break;
+            launch(next);
+        }
+        if (active.isEmpty()) {
             DownloadService idle = host;
             host = null;
             idle.stopSelf();
-            return;
         }
-        final Entry e = next;
-        active = e;
+    }
+
+    int runningCount() { return active.size(); }
+
+    private void launch(Entry e) {
         e.status = RUNNING;
         e.error = "";
-        e.current = 0; e.total = -1; e.unit = "";
+        String url = e.url;
+        EpisodeDownload job = new EpisodeDownload(e.site, e.proxy, directory(e), new EpisodeDownload.Progress() {
+            private long lastUpdate;
+            public void update(long n, long total, String unit) {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now - lastUpdate < 400 && n > 0 && n != total) return;
+                lastUpdate = now;
+                main.post(() -> {
+                    if (!RUNNING.equals(e.status)) return;
+                    e.current = n; e.total = total; e.unit = unit;
+                    updateViews();
+                    if (host != null) host.show(e);
+                });
+            }
+        });
+        active.put(e, job);
         changed(e);
         host.show(e);
-        String url = e.url;
-        final EpisodeDownload job = new EpisodeDownload(e.site, e.proxy, directory(e), (n, total, unit) -> {
-            long now = android.os.SystemClock.elapsedRealtime();
-            if (now - lastUpdate < 400 && n > 0 && n != total) return;
-            lastUpdate = now;
-            main.post(() -> {
-                if (active != e || !e.status.equals(RUNNING)) return;
-                e.current = n; e.total = total; e.unit = unit;
-                updateViews();
-                if (host != null) host.show(e);
-            });
-        });
-        transfer = job;
-        files.execute(() -> {
+        workers.execute(() -> {
             File done = null;
             String failure = "";
             try { done = job.run(url); }
@@ -258,9 +286,9 @@ final class Downloads {
             final File output = done;
             final String message = failure;
             main.post(() -> {
-                transfer = null;
-                active = null;
-                if (e.status.equals(RUNNING)) {
+                active.remove(e);
+                if (REMOVING.equals(e.status)) erase(e);
+                else if (RUNNING.equals(e.status)) {
                     if (output == null) { e.status = FAILED; e.error = message; }
                     else {
                         e.status = DONE; e.filename = output.getName();

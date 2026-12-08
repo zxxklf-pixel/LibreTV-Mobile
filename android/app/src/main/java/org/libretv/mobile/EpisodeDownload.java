@@ -38,7 +38,24 @@ final class EpisodeDownload {
         state = new File(directory, "checkpoint.json");
     }
 
-    void cancel() { cancelled = true; }
+    private final Set<HttpURLConnection> connections = new HashSet<>();
+
+    void cancel() {
+        List<HttpURLConnection> opened;
+        synchronized (connections) {
+            cancelled = true;
+            opened = new ArrayList<>(connections);
+        }
+        // Some Android HTTP implementations wait for an in-flight read in disconnect().
+        if (!opened.isEmpty()) new Thread(() -> {
+            for (HttpURLConnection c : opened) c.disconnect();
+        }, "LibreTV-cancel").start();
+    }
+
+    private void release(HttpURLConnection c) {
+        synchronized (connections) { connections.remove(c); }
+        c.disconnect();
+    }
     private void check() throws InterruptedIOException {
         if (cancelled || Thread.currentThread().isInterrupted()) throw new InterruptedIOException("下载已暂停");
     }
@@ -55,6 +72,8 @@ final class EpisodeDownload {
             File done = new File(directory, "episode." + ext);
             if (done.isFile() && done.length() > 0) return done;
         }
+        File[] abandoned = directory.listFiles((folder, name) -> name.startsWith("fetch-"));
+        if (abandoned != null) for (File temp : abandoned) temp.delete();
         URI address = http(url);
         if (proxy && !LibreApi.isProxyEndpoint(site, address)) address = http(site + "/api/proxy?url=" + LibreApi.encode(url));
         JSONObject checkpoint = checkpoint();
@@ -399,15 +418,16 @@ final class EpisodeDownload {
                 c.setRequestProperty("Range", range);
                 c.setRequestProperty("If-Range", validator);
             }
+            synchronized (connections) { check(); connections.add(c); }
             try {
                 int code = c.getResponseCode();
                 if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308) return new Response(address, c, code);
                 address = resolve(address, c.getHeaderField("Location"));
             } catch (IOException | RuntimeException e) {
-                c.disconnect();
+                release(c);
                 throw e;
             }
-            c.disconnect();
+            release(c);
         }
         throw new IOException("视频链接重定向次数过多");
     }
@@ -420,7 +440,7 @@ final class EpisodeDownload {
         }
     }
 
-    private static final class Response implements AutoCloseable {
+    private final class Response implements AutoCloseable {
         final URI uri;
         final HttpURLConnection c;
         final int code;
@@ -460,7 +480,7 @@ final class EpisodeDownload {
         }
         public void close() {
             if (stream != null) try { stream.close(); } catch (IOException ignored) {}
-            c.disconnect();
+            release(c);
         }
     }
 

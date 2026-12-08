@@ -70,6 +70,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         connection = getSharedPreferences("connection", MODE_PRIVATE);
+        Downloads.get(this).recoverQueue();
         login("");
         connect("");
     }
@@ -232,10 +233,7 @@ public final class MainActivity extends Activity {
         String token = siteUrl.equals(connection.getString("origin", "")) ? connection.getString("session", "") : "";
         LibreApi client = new LibreApi(siteUrl, token);
         hideKeyboard();
-        load("正在连接并读取点播源…", () -> {
-            JSONObject site = client.connect(password);
-            return client.catalog(site, null);
-        }, loaded -> {
+        load("正在连接…", () -> client.loadCatalog(password, store(client.baseUrl)), loaded -> {
             if (api == null || !api.baseUrl.equals(client.baseUrl)) {
                 query = ""; films = Collections.emptyList(); searchSummary = ""; feed = new DiscoveryFeed();
             }
@@ -467,7 +465,7 @@ public final class MainActivity extends Activity {
                             else skipped++;
                         } catch (JSONException e) { invalid++; }
                     }
-                    if (added > 0 && !queue.startQueue()) return;
+                    if (added > 0 && !queue.startQueue(this)) return;
                     String summary = "已加入 " + added + " 集" + (skipped > 0 ? "，跳过 " + skipped + " 集已有任务" : "")
                             + (invalid > 0 ? "，" + invalid + " 集缺少地址" : "");
                     Toast.makeText(this, summary, Toast.LENGTH_SHORT).show();

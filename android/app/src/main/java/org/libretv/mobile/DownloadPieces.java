@@ -4,7 +4,9 @@ import org.json.JSONObject;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.util.ArrayDeque;
 import java.util.UUID;
+import java.util.concurrent.*;
 
 /** One lock per piece lets a player seek ahead while the sequential writer keeps its place. */
 final class DownloadPieces {
@@ -114,13 +116,45 @@ final class DownloadPieces {
         }
     }
 
+    private File fetchAhead(int i) throws Exception {
+        synchronized (locks[i]) {
+            check.run();
+            return ensure(i);
+        }
+    }
+
     File pack(String ext, EpisodeDownload.Progress progress, String unit, long total) throws Exception {
+        // Keep only a small window of loose pieces. The writer checkpoints them in playlist order.
+        final int parallel = 3;
+        ExecutorService pool = Executors.newFixedThreadPool(parallel);
+        ArrayDeque<Future<File>> window = new ArrayDeque<>();
         try (FileOutputStream out = new FileOutputStream(part, true); RandomAccessFile idx = new RandomAccessFile(indexFile, "rw")) {
+            int next = completed;
             progress.update(unit.equals("分片") ? completed : start(completed), total, unit);
             for (int i = completed; i < count(); i++) {
+                check.run();
+                while (window.size() < parallel && next < count()) {
+                    final int piece = next++;
+                    window.add(pool.submit(() -> fetchAhead(piece)));
+                }
+                try { window.remove().get(); }
+                catch (ExecutionException ex) {
+                    Throwable cause = ex.getCause();
+                    if (cause instanceof Exception) throw (Exception)cause;
+                    throw new IOException("分片下载失败", cause);
+                }
                 append(i, out, idx);
                 progress.update(unit.equals("分片") ? i + 1 : ends[i], total, unit);
             }
+        } finally {
+            pool.shutdownNow();
+            // Retain directory ownership until every prefetch worker has released its files.
+            boolean interrupted = false;
+            while (!pool.isTerminated()) {
+                try { pool.awaitTermination(1, TimeUnit.SECONDS); }
+                catch (InterruptedException ex) { interrupted = true; }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
         }
         check.run();
         if (ext == null) {

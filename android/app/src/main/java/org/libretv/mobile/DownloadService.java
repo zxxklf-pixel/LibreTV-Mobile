@@ -31,14 +31,14 @@ public final class DownloadService extends Service {
             return START_NOT_STICKY;
         }
         library.attach(this);
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     void show(Downloads.Entry entry) {
         long now = android.os.SystemClock.elapsedRealtime();
         if (now - lastShown < 1000 && entry.total > 0 && entry.current < entry.total) return;
         lastShown = now;
-        notice.setContentTitle(entry.title).setContentText("下载中  " + Downloads.progress(entry))
+        notice.setContentTitle(entry.title).setContentText(library.runningCount() + " 集下载中  " + Downloads.progress(entry))
                 .setProgress(100, entry.total <= 0 ? 0 : (int)(100.0 * entry.current / entry.total), entry.total <= 0);
         getSystemService(NotificationManager.class).notify(NOTICE, notice.build());
     }

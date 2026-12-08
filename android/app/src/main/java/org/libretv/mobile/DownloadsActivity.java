@@ -17,17 +17,28 @@ import java.util.List;
 public final class DownloadsActivity extends Activity {
     private Downloads library;
     private final List<Downloads.Entry> entries = new ArrayList<>();
+    private ListView list;
     private BaseAdapter adapter;
     private String exportId;
     private final Runnable refresh = () -> {
-        entries.clear();
-        entries.addAll(library.newest());
-        adapter.notifyDataSetChanged();
+        List<Downloads.Entry> latest = library.newest();
+        if (!entries.equals(latest)) {
+            entries.clear();
+            entries.addAll(latest);
+            adapter.notifyDataSetChanged();
+            return;
+        }
+        // A progress tick must not interrupt a touch on another row.
+        for (int i = 0; i < list.getChildCount(); i++) {
+            DownloadRow row = (DownloadRow)list.getChildAt(i);
+            if (row.bound != null) row.bind(row.bound);
+        }
     };
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         library = Downloads.get(this);
+        library.recoverQueue();
         if (state != null) exportId = state.getString("exportId");
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -52,7 +63,7 @@ public final class DownloadsActivity extends Activity {
         TextView empty = Ui.text(this, "暂无下载。在选集页或播放器中点下载即可保存剧集。", 15, Ui.MUTED, false);
         empty.setPadding(0, dp(24), 0, 0);
         root.addView(empty);
-        ListView list = new ListView(this);
+        list = new ListView(this);
         list.setItemsCanFocus(true);
         list.setDivider(null);
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -76,6 +87,8 @@ public final class DownloadsActivity extends Activity {
         private final TextView title, status;
         private final ProgressBar progress;
         private final LinearLayout actions;
+        private Downloads.Entry bound;
+        private String boundStatus;
         DownloadRow() {
             super(DownloadsActivity.this);
             Context ctx = getContext();
@@ -102,35 +115,39 @@ public final class DownloadsActivity extends Activity {
         }
         void bind(Downloads.Entry e) {
             title.setText(e.title);
-            actions.removeAllViews();
+            boolean rebuild = bound != e || !e.status.equals(boundStatus);
+            bound = e;
+            boundStatus = e.status;
+            if (rebuild) actions.removeAllViews();
             String label;
             boolean running = e.status.equals(Downloads.RUNNING);
             switch (e.status) {
                 case Downloads.QUEUED:
                 case Downloads.RUNNING:
                     label = running ? "下载中" : "等待下载";
-                    if (running) action("边下边播", () -> play(e));
-                    action("暂停", () -> library.pause(e));
+                    if (rebuild && running) action("边下边播", () -> play(e));
+                    if (rebuild) action("暂停", () -> library.pause(e));
                     break;
                 case Downloads.PAUSED:
                     label = "已暂停";
-                    action("继续", () -> library.resume(e));
+                    if (rebuild) action("继续", () -> library.resume(DownloadsActivity.this, e));
                     break;
                 case Downloads.DONE:
                     label = "已保存";
-                    action("播放", () -> play(e)); action("另存到…", () -> export(e));
+                    if (rebuild) action("播放", () -> play(e));
+                    if (rebuild) action("另存到…", () -> export(e));
                     break;
                 case Downloads.REMOVING: label = "正在移除"; break;
                 default:
                     label = "下载失败" + (e.error.isEmpty() ? "" : " · " + e.error);
-                    action("重试", () -> library.resume(e));
+                    if (rebuild) action("重试", () -> library.resume(DownloadsActivity.this, e));
             }
             String value = Downloads.progress(e);
             status.setText(label + (value.isEmpty() ? "" : " · " + value));
             progress.setVisibility(running ? View.VISIBLE : View.GONE);
             progress.setIndeterminate(e.total <= 0);
             if (e.total > 0) progress.setProgress((int)(100.0 * e.current / e.total));
-            if (!e.status.equals(Downloads.REMOVING)) action("移除", () ->
+            if (rebuild && !e.status.equals(Downloads.REMOVING)) action("移除", () ->
                     new AlertDialog.Builder(DownloadsActivity.this).setTitle("移除《" + e.title + "》？")
                             .setMessage("将删除应用内的任务和本地视频。")
                             .setNegativeButton("取消", null).setPositiveButton("移除", (d, w) -> library.remove(e)).show());
@@ -145,7 +162,7 @@ public final class DownloadsActivity extends Activity {
 
     private void missing(Downloads.Entry e) {
         new AlertDialog.Builder(this).setMessage("本地视频已丢失，重新下载本集？").setNegativeButton("取消", null)
-                .setPositiveButton("重新下载", (d, w) -> library.resume(e)).show();
+                .setPositiveButton("重新下载", (d, w) -> library.resume(DownloadsActivity.this, e)).show();
     }
 
     private void export(Downloads.Entry e) {
